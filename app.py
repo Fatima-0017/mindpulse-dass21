@@ -232,10 +232,11 @@ elif st.session_state.page == "account":
 # --- FORGOT PASSWORD ---
 elif st.session_state.page == "reset":
     top_bar()
-    st.title("Choose a new password", anchor=False)
     sent_to = st.session_state.reset_email
-    if not mailer.is_set_up():
-        st.write("Password reset isn't available yet, because this app can't send email.")
+    ready = mailer.is_set_up()
+    st.title("Choose a new password" if ready else "Forgot password", anchor=False)
+    if not ready:
+        st.info("This feature is in progress. For now, you can create a new account or use MindPulse as a guest.")
     elif sent_to is None:
         with st.form("request_code"):
             email = st.text_input("Email", key="reset_address")

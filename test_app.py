@@ -347,6 +347,7 @@ class QuizTests(DatabaseTestCase):
         button(self.at, "Sign out").click().run()
         button(self.at, "Sign in").click().run()
         button(self.at, "Forgot").click().run()
+        self.assertIn("in progress", self.at.info[0].value)
         button(self.at, "Back").click().run()
         self.assertIn("Your account", [t.value for t in self.at.title])
         button(self.at, "Home").click().run()

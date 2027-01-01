@@ -16,6 +16,7 @@ from core_engine import (
     check_live_rushing,
     check_reliable_change,
 )
+from tips import show_tip
 from ui import SUBSCALES, apply_styles, helpline_list, history_chart, question_boxes, score_scales
 
 ANSWER_LABELS = {
@@ -299,7 +300,7 @@ elif st.session_state.page == "results":
             st.write("Your earlier check-ins couldn't be loaded, so there is no comparison this time.")
 
         st.header("Something to try", anchor=False)
-        st.write(score_data["recommended_tip"])
+        show_tip(score_data["primary_focus"])
 
         if res["hesitations"]:
             st.header("Where you paused", anchor=False)

@@ -1,5 +1,7 @@
 import time
-from datetime import datetime
+from datetime import datetime, timezone
+from html import escape
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -69,6 +71,11 @@ def reset_quiz(target_page: str = "quiz"):
     st.session_state.page = target_page
 
 
+def show_name(before: str, name: str, after: str = ""):
+    """Shows an email or nickname as plain text. Markdown would turn it into a mail link."""
+    st.html(f'<p class="mp-muted">{before}<strong>{escape(name)}</strong>{after}</p>')
+
+
 def go_to(page: str):
     st.session_state.page = page
     st.rerun()
@@ -95,6 +102,22 @@ def helplines_link():
         helpline_list(CRISIS_RESOURCES["helplines"])
 
 
+def local_time(moment: datetime) -> datetime:
+    """Converts a UTC time to the time zone of the person's browser."""
+    try:
+        return moment.astimezone(ZoneInfo(st.context.timezone))
+    except (TypeError, ValueError, KeyError, OSError):  # unknown zone
+        return moment
+
+
+def with_local_dates(history):
+    def convert(text):
+        moment = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+        return local_time(moment).strftime("%Y-%m-%d %H:%M")
+
+    return [{**check_in, "date": convert(check_in["date"])} for check_in in history]
+
+
 def is_guest() -> bool:
     return st.session_state.account is not None and st.session_state.account["id"] is None
 
@@ -102,9 +125,9 @@ def is_guest() -> bool:
 def load_history():
     """This person's check-ins, oldest first, or None if they can't be loaded."""
     if is_guest():
-        return st.session_state.guest_check_ins
+        return with_local_dates(st.session_state.guest_check_ins)
     try:
-        return storage.get_history(st.session_state.account["id"])
+        return with_local_dates(storage.get_history(st.session_state.account["id"]))
     except SQLAlchemyError:
         return None
 
@@ -155,7 +178,7 @@ if st.session_state.page == "welcome":
     account = st.session_state.account
     if account is None:
         with st.container(horizontal=True):
-            if st.button("Sign in", type="primary"):
+            if st.button("Sign in or create account", type="primary"):
                 go_to("account")
             if st.button("Use as guest"):
                 st.session_state.account = GUEST
@@ -167,11 +190,13 @@ if st.session_state.page == "welcome":
         )
         if st.button("Look at an example history", type="tertiary"):
             go_to("results")
+        if st.session_state.pop("account_deleted", False):
+            st.success("Your account and all its check-ins are deleted.")
     else:
         if is_guest():
             st.write("You're using MindPulse as a **guest**. Nothing is saved after you close or refresh the page.")
         else:
-            st.write(f"Signed in as **{account['name']}**")
+            show_name("Signed in as ", account["name"])
         with st.container(horizontal=True):
             start = st.button("Start check-in", type="primary")
             view_history = st.button("See my history")
@@ -191,9 +216,17 @@ if st.session_state.page == "welcome":
     st.divider()
     st.write(
         "MindPulse uses the DASS-21, a standard questionnaire for depression, anxiety and stress. "
-        "It is for your own reflection and can't give you a diagnosis."
+        "It suits ages 14 and up. It is for your own reflection and can't give you a diagnosis."
     )
     helplines_link()
+    if account and not is_guest():
+        with st.popover("Delete my account", type="tertiary"):
+            st.write("This deletes your account, scores and notes for good. It can't be undone.")
+            if st.button("Delete everything") and attempt(storage.delete_account, account["id"]):
+                st.session_state.clear()
+                st.session_state.account_deleted = True
+                st.rerun()
+    st.caption("DASS-21: Lovibond, S.H. & Lovibond, P.F. (1995), [dass.psy.unsw.edu.au](https://dass.psy.unsw.edu.au).")
 
 
 # --- SIGN IN & CREATE ACCOUNT ---
@@ -338,6 +371,8 @@ elif st.session_state.page == "reflection":
         placeholder="Exams, work, sleep, family, anything else",
         height=130,
     )
+    if not is_guest():
+        st.caption("Your note is saved with your scores, and you can read it again in your history.")
 
     with st.container(horizontal=True):
         back = st.button("Back")
@@ -357,7 +392,7 @@ elif st.session_state.page == "reflection":
             previous_scores = {sub: last[sub] for sub in SUBSCALES}
             previous_date = last["date"]
 
-        score_data = calculate_scores(st.session_state.answers)
+        score_data = calculate_scores(st.session_state.answers, reflection_note)
         hesitations = analyze_hesitation(st.session_state.timings, min_seconds=8.0)
 
         # The results, and the support details if needed, show even if saving fails.
@@ -375,7 +410,12 @@ elif st.session_state.page == "reflection":
             "quality_data": analyze_response_quality(
                 st.session_state.answers, st.session_state.timings
             ),
-            "rci_data": check_reliable_change(score_data["scores"], previous_scores, previous_date),
+            "rci_data": check_reliable_change(
+                score_data["scores"],
+                previous_scores,
+                previous_date,
+                local_time(datetime.now(timezone.utc)),
+            ),
         }
         st.session_state.page = "results"
         st.rerun()
@@ -388,15 +428,15 @@ elif st.session_state.page == "results":
 
     top_bar()
     if res:
-        now = datetime.now()
+        now = local_time(datetime.now(timezone.utc))
         st.title("Your results", anchor=False)
-        st.caption(f"{st.session_state.account['name']}, {now.day} {now:%B %Y}")
+        show_name("", st.session_state.account["name"], f", {now.day} {now:%B %Y}")
     elif is_example:
         st.title("Example history", anchor=False)
         st.caption("Sample data, to show what a few weeks of check-ins looks like.")
     else:
         st.title("Your history", anchor=False)
-        st.caption(st.session_state.account["name"])
+        show_name("", st.session_state.account["name"])
 
     if res:
         score_data = res["score_data"]
@@ -451,9 +491,13 @@ elif st.session_state.page == "results":
         st.header("Over time", anchor=False)
         st.caption("The shaded area is the normal range. Scores run from 0 to 42.")
         st.plotly_chart(history_chart(history), width="stretch", config={"displayModeBar": False})
-        with st.expander("See the numbers"):
-            table = pd.DataFrame(history)[["date", *SUBSCALES]].iloc[::-1]
-            st.dataframe(table.rename(columns={"date": "Date"}), hide_index=True, width="stretch")
+        with st.expander("See the numbers and notes"):
+            table = pd.DataFrame(history)[["date", *SUBSCALES, "reflection_note"]].iloc[::-1]
+            st.dataframe(
+                table.rename(columns={"date": "Date", "reflection_note": "Note"}),
+                hide_index=True,
+                width="stretch",
+            )
     elif history and not res:
         st.write("You have one check-in so far. Your chart starts with the second.")
     elif not history:

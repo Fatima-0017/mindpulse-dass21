@@ -1,3 +1,4 @@
+import re
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -47,15 +48,31 @@ SUBSCALE_TIPS = {
 
 CRISIS_RESOURCES = {
     "message": (
-        "Your responses indicate severe distress. This tool tracks wellness patterns and is not a medical diagnosis, so "
-        "please consider reaching out to a mental health professional or a confidential support line today."
+        "Your answers suggest this week has been very hard. This isn't a diagnosis, but please consider "
+        "talking to a mental health professional, or to one of these support lines today."
     ),
     "helplines": [
-        "Umang Pakistan (24/7 Mental Health Helpline): 0311-7786264",
-        "Rozan Counseling Helpline: 0800-22444 / 0304-111-1741",
-        "International Resources: findahelpline.com",
+        "In immediate danger: 1122 in Pakistan, or your local emergency number",
+        "Umang, 24 hours a day: 0311-7786264",
+        "Rozan, Monday to Friday, 9 am to 5 pm: 0304-111-1741 or 0800-22444",
+        "Outside Pakistan: findahelpline.com",
     ],
 }
+
+# Words in the optional note that offer support whatever the scores are. Showing the helplines
+# when they aren't needed does little harm, so this doesn't try to rule out "I'm not suicidal".
+SUPPORT_NOTE_PATTERN = re.compile(
+    r"suicid|self[\s-]?harm|(kill|hurt|harm|cut)(ing|ting)? my\s?self|end(ing)? (my life|it all)"
+    r"|(want|wanted|wanting|wish|ready|going) (to|i could) die|(wish i (was|were)|better off) dead"
+    r"|(don'?t|do not) (want to|wanna) (live|be alive|be here|exist|wake up)"
+    r"|(no|any) (reason|point) (to|in) (live|living)"
+    r"|khud\s?-?k[ua]shi|marna (chaht[ai]|hai)|خودکشی|خود کشی|مرنا چاہ",
+    re.IGNORECASE,
+)
+SUPPORT_NOTE_MESSAGE = (
+    "Thank you for writing that down. If you're thinking about hurting yourself or ending your life, "
+    "please talk to someone now. You can call one of these lines even if you aren't sure how serious it is."
+)
 
 # Item 21 ("I felt that life was meaningless") offers support on its own, whatever the subscale totals.
 SUPPORT_ITEM_ID = 21
@@ -108,10 +125,11 @@ def get_severity(subscale: str, score: int) -> str:
     return "Unknown"
 
 
-def calculate_scores(answers: List[int]) -> Dict:
+def calculate_scores(answers: List[int], note: str = "") -> Dict:
     """
     Takes 21 responses (each 0-3), calculates multiplied D/A/S totals,
-    assigns severity labels, selects tailored advice, and checks crisis thresholds.
+    assigns severity labels, selects tailored advice, and checks whether the answers
+    or the optional note call for showing support.
     """
     if len(answers) != 21:
         raise ValueError(f"Expected 21 answers, got {len(answers)}.")
@@ -143,10 +161,13 @@ def calculate_scores(answers: List[int]) -> Dict:
         item["id"] == SUPPORT_ITEM_ID and int(val) >= SUPPORT_ITEM_MIN_ANSWER
         for item, val in zip(DASS_21_ITEMS, answers)
     )
-    crisis_alert = severe_score or support_item_raised
+    support_note = bool(SUPPORT_NOTE_PATTERN.search((note or "").replace("\u2019", "'")))
+    crisis_alert = support_note or severe_score or support_item_raised
 
     crisis_resources = None
-    if severe_score:
+    if support_note:
+        crisis_resources = {**CRISIS_RESOURCES, "message": SUPPORT_NOTE_MESSAGE}
+    elif severe_score:
         crisis_resources = CRISIS_RESOURCES
     elif support_item_raised:
         crisis_resources = {**CRISIS_RESOURCES, "message": SUPPORT_ITEM_MESSAGE}
@@ -177,7 +198,7 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
     Evaluates Insufficient Effort Responding (IER) across 4 psychometric signals:
     1. Impossible reading speed (< 35s total or 5+ consecutive clicks < 1.2s)
     2. Straightlining (7+ identical non-zero responses in a row, or rushed all-zeros)
-    3. Repeating zig-zag click patterns (e.g., 1-2-1-2-1-2 or 0-1-2-3-0-1-2-3)
+    3. Repeating click patterns (e.g., 1-2-1-2 or 0-1-2-3) that run for 10 or more answers
     4. Semantic twin inconsistency across closely related DASS-21 pairs
     """
     clean_answers = [int(a if a is not None else 0) for a in answers]
@@ -217,18 +238,12 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
             "Every answer was 0."
         )
 
-    has_cycle = False
-    for i in range(len(clean_answers) - 5):
-        w = clean_answers[i : i + 6]
-        if w[0] == w[2] == w[4] and w[1] == w[3] == w[5] and w[0] != w[1]:
-            has_cycle = True
-            break
-    if not has_cycle:
-        for i in range(len(clean_answers) - 7):
-            w = clean_answers[i : i + 8]
-            if w[:4] == w[4:] and len(set(w[:4])) > 1:
-                has_cycle = True
-                break
+    # Short repeats turn up by chance in honest answers, so a pattern has to run for 10 or more.
+    has_cycle = any(
+        len(set(run)) > 1 and all(run[k] == run[k - period] for k in range(period, len(run)))
+        for period, length in ((2, 10), (3, 12), (4, 12))
+        for run in (clean_answers[i : i + length] for i in range(len(clean_answers) - length + 1))
+    )
 
     if has_cycle:
         flags.append(
@@ -278,6 +293,15 @@ def analyze_hesitation(timings: List[float], min_seconds: float = 8.0) -> List[D
     return paired[:2]
 
 
+def _mentions(text: str, keyword: str, skip_negated: bool) -> bool:
+    """Finds a whole word, with its common endings. Can skip "not good" and "wasn't calm"."""
+    for match in re.finditer(rf"\b{re.escape(keyword)}(s|es|ed|ing|ness)?\b", text):
+        before = text[: match.start()].replace("\u2019", "'")
+        if not (skip_negated and re.search(r"(\b(not|no|never|nothing|cannot)|n't)(\s+\w+){0,2}\s+$", before)):
+            return True
+    return False
+
+
 def analyze_reflection(note_text: str) -> Dict:
     """Lightweight keyword/theme scanner for the optional 2-sentence reflection box."""
     if not note_text or not note_text.strip():
@@ -296,7 +320,7 @@ def analyze_reflection(note_text: str) -> Dict:
     matched_words = []
 
     for theme, keywords in theme_lexicon.items():
-        hits = [kw for kw in keywords if kw in text_lower]
+        hits = [kw for kw in keywords if _mentions(text_lower, kw, theme == "Positive & Grounded")]
         if hits:
             detected_themes.append(theme)
             matched_words.extend(hits)
@@ -312,6 +336,7 @@ def check_reliable_change(
     current_scores: Dict[str, int],
     previous_scores: Optional[Dict[str, int]],
     previous_date: Optional[str] = None,
+    now: Optional[datetime] = None,
 ) -> Dict:
     """
     Adapts comparison framing to the actual check-in cadence (same-day, daily, or weekly)
@@ -327,25 +352,18 @@ def check_reliable_change(
     time_phrase = "since your last check-in"
 
     if previous_date:
-        try:
-            prev_dt = datetime.strptime(previous_date, "%Y-%m-%d %H:%M")
-            delta = datetime.now() - prev_dt
-            days = delta.days
-            if days == 0:
-                cadence_label = "Same-Day Check-In Comparison"
-                time_phrase = "since your earlier check-in today"
-            elif days == 1:
-                cadence_label = "Daily Check-In Comparison"
-                time_phrase = "since yesterday"
-            elif days < 7:
-                cadence_label = f"Multi-Day Comparison ({days} Days)"
-                time_phrase = f"over the past {days} days"
-            else:
-                weeks = max(1, round(days / 7))
-                cadence_label = f"Week-over-Week Change ({weeks}w)"
-                time_phrase = f"over the past {days} days"
-        except ValueError:
-            pass
+        # Count calendar days, so that last night is "yesterday". Both times are the person's own.
+        previous_day = datetime.strptime(previous_date, "%Y-%m-%d %H:%M").date()
+        days = ((now or datetime.now()).date() - previous_day).days
+        if days <= 0:
+            cadence_label = "Same-Day Check-In Comparison"
+            time_phrase = "since your earlier check-in today"
+        elif days == 1:
+            cadence_label = "Daily Check-In Comparison"
+            time_phrase = "since yesterday"
+        else:
+            cadence_label = f"Multi-Day Comparison ({days} Days)"
+            time_phrase = f"over the past {days} days"
 
     insights = []
     for sub in ["Depression", "Anxiety", "Stress"]:

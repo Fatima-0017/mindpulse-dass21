@@ -152,12 +152,11 @@ elif st.session_state.page == "quiz":
         3: "3 — Applied to me very much, or most of the time",
     }
 
-    default_choice = st.session_state.answers[idx] if st.session_state.answers[idx] is not None else 0
     selected = st.radio(
         "Select your response:",
         options=list(options.keys()),
         format_func=lambda x: options[x],
-        index=default_choice,
+        index=st.session_state.answers[idx],  # None leaves the question unanswered
         key=f"radio_q_{idx}",
     )
 
@@ -165,13 +164,14 @@ elif st.session_state.page == "quiz":
     with col_back:
         if idx > 0:
             if st.button("← Previous", use_container_width=True):
+                st.session_state.answers[idx] = selected
                 st.session_state.q_index -= 1
                 st.session_state.q_start_time = time.time()
                 st.rerun()
 
     with col_next:
         btn_label = "Continue to Reflection →" if idx == 20 else "Next Question →"
-        if st.button(btn_label, type="primary", use_container_width=True):
+        if st.button(btn_label, type="primary", disabled=selected is None, use_container_width=True):
             elapsed = time.time() - st.session_state.q_start_time
             st.session_state.answers[idx] = selected
             st.session_state.timings[idx] += elapsed
@@ -254,7 +254,7 @@ elif st.session_state.page == "results":
         score_data = res["score_data"]
         quality_data = res.get("quality_data")
 
-        # Safety Net Banner if Severe or Extremely Severe
+        # Safety Net Banner if Severe or Extremely Severe, or if item 21 was rated high
         if score_data["crisis_alert"] and score_data["crisis_resources"]:
             crisis = score_data["crisis_resources"]
             helpline_bullets = "\n".join([f"- **{h}**" for h in crisis["helplines"]])

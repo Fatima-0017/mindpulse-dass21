@@ -1,9 +1,13 @@
 import time
-import pandas as pd
-import plotly.express as px
-import streamlit as st
+from datetime import datetime
 
+import pandas as pd
+import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
+
+import storage
 from core_engine import (
+    CRISIS_RESOURCES,
     DASS_21_ITEMS,
     analyze_hesitation,
     analyze_reflection,
@@ -11,52 +15,29 @@ from core_engine import (
     calculate_scores,
     check_live_rushing,
     check_reliable_change,
-    get_user_history,
-    init_db,
-    save_assessment,
-    seed_demo_history,
 )
+from ui import SUBSCALES, apply_styles, helpline_list, history_chart, question_boxes, score_scales
+
+ANSWER_LABELS = {
+    0: "**0** Did not apply to me at all",
+    1: "**1** Applied to me to some degree, or some of the time",
+    2: "**2** Applied to me to a considerable degree, or a good part of the time",
+    3: "**3** Applied to me very much, or most of the time",
+}
 
 # --- PAGE CONFIG & INITIALIZATION ---
 st.set_page_config(
-    page_title="MindPulse | DASS-21 Wellness Tracker",
-    page_icon="🌿",
+    page_title="MindPulse: DASS-21 check-in",
+    page_icon="static/icon.png",
     layout="centered",
 )
-init_db()
-
-st.markdown(
-    """
-    <style>
-    .question-card {
-        background-color: #FFFFFF;
-        padding: 1.75rem;
-        border-radius: 12px;
-        border: 1px solid #CBD5E1;
-        margin-bottom: 1.25rem;
-        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
-    }
-    .question-text {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: #0F172A;
-        margin: 0;
-    }
-    .sub-caption {
-        font-size: 0.85rem;
-        color: #64748B;
-        margin-bottom: 0.4rem;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+apply_styles()
 
 # --- SESSION STATE SETUP ---
 if "page" not in st.session_state:
     st.session_state.page = "welcome"
-if "user_id" not in st.session_state:
-    st.session_state.user_id = "demo_user"
+if "account" not in st.session_state:
+    st.session_state.account = None  # {"id", "username"} once signed in
 if "q_index" not in st.session_state:
     st.session_state.q_index = 0
 if "answers" not in st.session_state:
@@ -77,327 +58,285 @@ def reset_quiz(target_page: str = "quiz"):
     st.session_state.page = target_page
 
 
-# --- SCREEN 1: WELCOME & ONBOARDING ---
-if st.session_state.page == "welcome":
-    st.title("🌿 MindPulse Check-In")
-    st.markdown(
-        "A smart, private reflection tool powered by the **DASS-21** scale—designed for "
-        "**weekly baseline tracking** or **daily check-ins** during high-stress periods."
-    )
+def top_bar(can_stop: bool = False):
+    """App name on the left and, during a check-in, a way out on the right."""
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+        st.html('<p class="mp-name">MindPulse</p>', width="content")
+        if can_stop:
+            with st.popover("Stop", width="content"):
+                st.write("Your answers so far won't be saved.")
+                if st.button("Leave check-in", width="stretch"):
+                    reset_quiz("welcome")
+                    st.rerun()
 
-    st.info(
-        "**Note:** This tool is designed for personal wellness tracking and self-reflection. "
-        "It does not provide a medical or clinical diagnosis."
-    )
 
-    user_input = st.text_input(
-        "Enter a nickname or User ID to track your history:",
-        value=st.session_state.user_id,
-        help="Use 'demo_user' to test with pre-loaded multi-week trend data, or enter your own name.",
-    )
-    st.session_state.user_id = user_input.strip() or "guest_user"
+def helplines_link():
+    with st.expander("Talk to someone now"):
+        helpline_list(CRISIS_RESOURCES["helplines"])
 
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("Start 21-Item Check-In →", type="primary", use_container_width=True):
-            reset_quiz("quiz")
+
+def load_history():
+    """The signed-in person's check-ins, oldest first, or None if they can't be loaded."""
+    try:
+        return storage.get_history(st.session_state.account["id"])
+    except SQLAlchemyError:
+        return None
+
+
+def account_form(key: str, label: str, action, note: str = ""):
+    """Nickname and password form that signs the person in when `action` succeeds."""
+    with st.form(key):
+        nickname = st.text_input("Nickname", key=f"{key}_name")
+        password = st.text_input("Password", type="password", key=f"{key}_password")
+        if note:
+            st.caption(note)
+        submitted = st.form_submit_button(label, type="primary")
+    if submitted:
+        try:
+            st.session_state.account = action(nickname, password)
+        except storage.AccountError as problem:
+            st.error(str(problem))
+        except SQLAlchemyError:
+            st.error("Accounts can't be reached right now. Please try again in a minute.")
+        else:
             st.rerun()
 
-    with col2:
-        if st.button("📊 View Trend Dashboard", use_container_width=True):
-            if st.session_state.user_id.lower() == "demo_user":
-                seed_demo_history("demo_user")
+
+def sign_out_button():
+    if st.button("Sign out"):
+        st.session_state.clear()
+        st.rerun()
+
+
+# --- SCREEN 1: WELCOME ---
+if st.session_state.page == "welcome":
+    top_bar()
+    st.title("How has your past week been?", anchor=False)
+    st.write(
+        "Answer 21 short statements about the last seven days. You'll see where you stand on "
+        "depression, anxiety and stress, and how that changes each time you come back."
+    )
+
+    if st.session_state.account:
+        st.write(f"Signed in as **{st.session_state.account['username']}**")
+        with st.container(horizontal=True):
+            start = st.button("Start check-in", type="primary")
+            view_history = st.button("See my history")
+            sign_out_button()
+        if start or view_history:
             st.session_state.latest_result = None
+            reset_quiz("quiz" if start else "results")
+            st.rerun()
+    else:
+        if storage.is_temporary():
+            st.warning("No online database is connected, so check-ins may be lost when the app restarts.")
+        sign_in_tab, create_tab = st.tabs(["Sign in", "Create account"])
+        with sign_in_tab:
+            account_form("sign_in", "Sign in", storage.sign_in)
+        with create_tab:
+            account_form(
+                "create_account",
+                "Create account",
+                storage.create_account,
+                f"Use at least {storage.MIN_PASSWORD_LENGTH} characters. A forgotten password can't be "
+                "reset, so keep it somewhere safe. Other visitors can't see your check-ins, but the "
+                "people who run this app can access its database.",
+            )
+        if st.button("Look at an example history", type="tertiary"):
             st.session_state.page = "results"
             st.rerun()
 
+    st.divider()
+    st.write(
+        "MindPulse uses the DASS-21, a standard questionnaire for depression, anxiety and stress. "
+        "It is for your own reflection and can't give you a diagnosis."
+    )
+    helplines_link()
 
-# --- SCREEN 2: FOCUS-MODE QUIZ (ONE QUESTION AT A TIME) ---
+
+# --- SCREEN 2: ONE STATEMENT AT A TIME ---
 elif st.session_state.page == "quiz":
     idx = st.session_state.q_index
     item = DASS_21_ITEMS[idx]
 
-    # Top bar with progress + End Check-In Anytime button
-    top_left, top_right = st.columns([4, 1])
-    with top_left:
-        st.caption(f"Question {idx + 1} of 21  •  Reflect on how much this applied to you **over the past week**")
-    with top_right:
-        if st.button("✕ End", help="Exit check-in and return to home without saving", use_container_width=True):
-            reset_quiz("welcome")
-            st.rerun()
+    top_bar(can_stop=True)
+    question_boxes(idx, st.session_state.answers)
+    st.html(f'<p class="mp-muted">{idx + 1} of 21. Over the past week:</p>')
 
-    st.progress((idx + 1) / 21)
+    with st.container(key="question"):
+        st.title(item["text"], anchor=False)
 
-    # Mid-quiz gentle pace nudge if rushing detected
-    if check_live_rushing(st.session_state.timings, idx):
-        st.info(
-            "🌿 **Gentle Pace Reminder:** You're moving quite fast through these statements. "
-            "Pausing just 3–4 seconds to reflect makes your personal insights much more accurate."
+    with st.container(key="answers"):
+        selected = st.radio(
+            "How much did this apply to you?",
+            options=list(ANSWER_LABELS),
+            format_func=ANSWER_LABELS.get,
+            index=st.session_state.answers[idx],  # None leaves the question unanswered
+            key=f"radio_q_{idx}",
+            label_visibility="collapsed",
+            width="stretch",
         )
 
-    st.markdown(
-        f"""
-        <div class="question-card">
-            <p class="sub-caption">Statement #{item['id']}</p>
-            <p class="question-text">"{item['text']}"</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    if check_live_rushing(st.session_state.timings, idx):
+        st.info("You're going quite fast. A few seconds on each statement gives you a truer result.")
 
-    options = {
-        0: "0 — Did not apply to me at all",
-        1: "1 — Applied to me to some degree, or some of the time",
-        2: "2 — Applied to me to a considerable degree, or a good part of time",
-        3: "3 — Applied to me very much, or most of the time",
-    }
-
-    selected = st.radio(
-        "Select your response:",
-        options=list(options.keys()),
-        format_func=lambda x: options[x],
-        index=st.session_state.answers[idx],  # None leaves the question unanswered
-        key=f"radio_q_{idx}",
-    )
-
-    col_back, col_next = st.columns([1, 2])
+    with st.container(key="nav"):
+        col_back, col_next = st.columns([1, 2])
     with col_back:
-        if idx > 0:
-            if st.button("← Previous", use_container_width=True):
-                st.session_state.answers[idx] = selected
-                st.session_state.q_index -= 1
-                st.session_state.q_start_time = time.time()
-                st.rerun()
+        if idx > 0 and st.button("Previous", width="stretch"):
+            st.session_state.answers[idx] = selected
+            st.session_state.q_index -= 1
+            st.session_state.q_start_time = time.time()
+            st.rerun()
 
     with col_next:
-        btn_label = "Continue to Reflection →" if idx == 20 else "Next Question →"
-        if st.button(btn_label, type="primary", disabled=selected is None, use_container_width=True):
-            elapsed = time.time() - st.session_state.q_start_time
+        label = "Continue" if idx == 20 else "Next"
+        if st.button(label, type="primary", disabled=selected is None, width="stretch"):
             st.session_state.answers[idx] = selected
-            st.session_state.timings[idx] += elapsed
-
+            st.session_state.timings[idx] += time.time() - st.session_state.q_start_time
             if idx < 20:
                 st.session_state.q_index += 1
                 st.session_state.q_start_time = time.time()
-                st.rerun()
             else:
                 st.session_state.page = "reflection"
-                st.rerun()
-
-
-# --- SCREEN 3: OPTIONAL 2-SENTENCE FREE-TEXT REFLECTION ---
-elif st.session_state.page == "reflection":
-    top_l, top_r = st.columns([4, 1])
-    with top_l:
-        st.title("📝 Quick Context Note")
-    with top_r:
-        st.write("")
-        if st.button("✕ End", help="Exit check-in without saving", use_container_width=True):
-            reset_quiz("welcome")
             st.rerun()
 
-    st.markdown(
-        "Numbers only tell part of the story. Add 1–2 sentences about what has been on "
-        "your mind (exams, work, sleep, or anything else)—or skip straight to your results."
-    )
+
+# --- SCREEN 3: OPTIONAL NOTE ---
+elif st.session_state.page == "reflection":
+    top_bar(can_stop=True)
+    st.title("Anything you want to add?", anchor=False)
+    st.write("A sentence or two about what was going on this week. You can leave this empty.")
 
     reflection_note = st.text_area(
-        "Optional reflection:",
-        placeholder="e.g., Feeling exhausted from project deadlines and haven't been sleeping well...",
-        height=110,
+        "Your note",
+        placeholder="Exams, work, sleep, family, anything else",
+        height=130,
     )
 
-    if st.button("Calculate Results & Insights ✨", type="primary", use_container_width=True):
-        prior_history = get_user_history(st.session_state.user_id)
+    if st.button("See my results", type="primary"):
+        prior_history = load_history()
         previous_scores = None
         previous_date = None
         if prior_history:
             last = prior_history[-1]
-            previous_scores = {
-                "Depression": last["Depression"],
-                "Anxiety": last["Anxiety"],
-                "Stress": last["Stress"],
-            }
+            previous_scores = {sub: last[sub] for sub in SUBSCALES}
             previous_date = last["date"]
 
         score_data = calculate_scores(st.session_state.answers)
         hesitations = analyze_hesitation(st.session_state.timings, min_seconds=8.0)
-        reflection_data = analyze_reflection(reflection_note)
-        quality_data = analyze_response_quality(st.session_state.answers, st.session_state.timings)
-        rci_data = check_reliable_change(score_data["scores"], previous_scores, previous_date)
 
-        save_assessment(
-            user_id=st.session_state.user_id,
-            scores=score_data["scores"],
-            reflection_note=reflection_note,
-            hesitation_items=hesitations,
-            source="web",
-        )
+        try:
+            storage.save_check_in(
+                st.session_state.account["id"],
+                storage.make_check_in(score_data["scores"], reflection_note, hesitations),
+            )
+            saved = True
+        except SQLAlchemyError:
+            saved = False  # still show the results, and the support details if needed
 
         st.session_state.latest_result = {
             "score_data": score_data,
+            "previous_scores": previous_scores,
+            "history_loaded": prior_history is not None,
+            "saved": saved,
             "hesitations": hesitations,
-            "reflection_data": reflection_data,
-            "quality_data": quality_data,
-            "rci_data": rci_data,
+            "reflection_data": analyze_reflection(reflection_note),
+            "quality_data": analyze_response_quality(
+                st.session_state.answers, st.session_state.timings
+            ),
+            "rci_data": check_reliable_change(score_data["scores"], previous_scores, previous_date),
         }
         st.session_state.page = "results"
         st.rerun()
 
 
-# --- SCREEN 4: RESULTS, PARADATA INSIGHTS & LONGITUDINAL TRENDS ---
+# --- SCREEN 4: RESULTS & HISTORY ---
 elif st.session_state.page == "results":
-    st.title(f"📊 Wellness Insights — `{st.session_state.user_id}`")
+    res = st.session_state.latest_result
+    is_example = st.session_state.account is None
 
-    if st.session_state.latest_result:
-        res = st.session_state.latest_result
+    top_bar()
+    if res:
+        now = datetime.now()
+        st.title("Your results", anchor=False)
+        st.caption(f"{st.session_state.account['username']}, {now.day} {now:%B %Y}")
+    elif is_example:
+        st.title("Example history", anchor=False)
+        st.caption("Sample data, to show what a few weeks of check-ins looks like.")
+    else:
+        st.title("Your history", anchor=False)
+        st.caption(st.session_state.account["username"])
+
+    if res:
         score_data = res["score_data"]
-        quality_data = res.get("quality_data")
+        quality = res["quality_data"]
 
-        # Safety Net Banner if Severe or Extremely Severe, or if item 21 was rated high
+        # Support comes first if scores are severe or item 21 was rated high
         if score_data["crisis_alert"] and score_data["crisis_resources"]:
-            crisis = score_data["crisis_resources"]
-            helpline_bullets = "\n".join([f"- **{h}**" for h in crisis["helplines"]])
-            st.error(f"### 🤍 Support Is Available\n{crisis['message']}\n\n{helpline_bullets}")
+            with st.container(key="support"):
+                st.header("You don't have to handle this alone", anchor=False)
+                st.write(score_data["crisis_resources"]["message"])
+                helpline_list(score_data["crisis_resources"]["helplines"])
 
-        # Reflection Quality / Validity Callout
-        if quality_data:
-            if quality_data["is_valid"]:
-                st.success(
-                    f"🧭 **{quality_data['confidence_label']}** • Completed in {quality_data['total_seconds']}s "
-                    f"with consistent, thoughtful pacing."
-                )
-            else:
-                flag_bullets = "\n".join([f"- {f}" for f in quality_data["flags"]])
-                st.warning(
-                    f"⚠️ **{quality_data['confidence_label']}**\n\n{flag_bullets}\n\n"
-                    "Your scores are still shown below, or you can retake the check-in at a slower pace."
-                )
-                if st.button("🔄 Retake Check-In at a Slower Pace"):
+        if not res["saved"]:
+            st.warning("This check-in couldn't be saved, so it won't appear in your history.")
+
+        if not quality["is_valid"]:
+            with st.container(border=True):
+                st.write("**These scores may be off.** " + " ".join(quality["flags"]))
+                if st.button("Retake it slowly"):
                     reset_quiz("quiz")
                     st.rerun()
 
-        # Three Subscale Score Cards
-        st.subheader("Current Subscale Scores (0–42 Scale)")
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            st.metric(
-                label="Depression",
-                value=f"{score_data['scores']['Depression']} / 42",
-                delta=score_data["severities"]["Depression"],
-                delta_color="off",
-            )
-        with c2:
-            st.metric(
-                label="Anxiety",
-                value=f"{score_data['scores']['Anxiety']} / 42",
-                delta=score_data["severities"]["Anxiety"],
-                delta_color="off",
-            )
-        with c3:
-            st.metric(
-                label="Stress",
-                value=f"{score_data['scores']['Stress']} / 42",
-                delta=score_data["severities"]["Stress"],
-                delta_color="off",
-            )
+        score_scales(score_data["scores"], score_data["severities"], res["previous_scores"])
 
-        # Subscale-Matched Actionable Advice
-        st.info(f"**Tailored Focus ({score_data['primary_focus']}):** {score_data['recommended_tip']}")
-
-        # Adaptive Daily / Weekly Change Comparison
-        rci_data = res.get("rci_data")
-        if isinstance(rci_data, dict):
-            st.subheader(f"🔄 {rci_data['cadence_label']}")
-            for note in rci_data["notes"]:
+        st.header("Since last time", anchor=False)
+        if res["history_loaded"]:
+            for note in res["rci_data"]["notes"]:
                 st.write(note)
-        elif res.get("rci_notes"):
-            st.subheader("🔄 Check-In Comparison")
-            for note in res["rci_notes"]:
-                st.write(note)
+        else:
+            st.write("Your earlier check-ins couldn't be loaded, so there is no comparison this time.")
 
-        # Paradata (Hesitation) + NLP Reflection Themes
-        st.subheader("🔍 Deeper Reflection Signals")
-        col_left, col_right = st.columns(2)
+        st.header("Something to try", anchor=False)
+        st.write(score_data["recommended_tip"])
 
-        with col_left:
-            st.markdown("**Items You Paused Longest On**")
-            if res["hesitations"]:
-                for h in res["hesitations"]:
-                    st.write(f"- **Q{h['id']} ({h['seconds']}s):** *\"{h['text']}\"*")
-            else:
-                st.caption("You answered all items at a steady pace (no extended pauses detected).")
+        if res["hesitations"]:
+            st.header("Where you paused", anchor=False)
+            st.write("You spent longest on these. They may be worth a second thought.")
+            st.markdown(
+                "\n".join(f"- {h['text']} ({h['seconds']:.0f} seconds)" for h in res["hesitations"])
+            )
 
-        with col_right:
-            st.markdown("**Reflection Note Themes**")
-            ref = res["reflection_data"]
-            if ref["has_note"]:
-                st.write("**Detected Themes:** " + ", ".join(ref["themes"]))
-                if ref["matched_keywords"]:
-                    st.caption("Keywords spotted: " + ", ".join(ref["matched_keywords"]))
-            else:
-                st.caption("No free-text reflection note was added for this session.")
+        if res["reflection_data"]["matched_keywords"]:
+            st.header("In your note", anchor=False)
+            st.write("You touched on: " + ", ".join(t.lower() for t in res["reflection_data"]["themes"]) + ".")
 
-        st.divider()
+    history = storage.demo_history() if is_example else load_history()
+    if history is None:
+        st.error("Your history can't be loaded right now. Please try again in a minute.")
+    elif len(history) >= 2:
+        st.header("Over time", anchor=False)
+        st.caption("The shaded area is the normal range. Scores run from 0 to 42.")
+        st.plotly_chart(history_chart(history), width="stretch", config={"displayModeBar": False})
+        with st.expander("See the numbers"):
+            table = pd.DataFrame(history)[["date", *SUBSCALES]].iloc[::-1]
+            st.dataframe(table.rename(columns={"date": "Date"}), hide_index=True, width="stretch")
+    elif history and not res:
+        st.write("You have one check-in so far. Your chart starts with the second.")
+    elif not history:
+        st.write("You have no check-ins yet.")
 
-    # Longitudinal Trend Chart
-    # Longitudinal Trend Chart
-    st.subheader("📈 Daily & Weekly Trajectory")
+    with st.container(horizontal=True):
+        if is_example:
+            if st.button("Start your own", type="primary"):
+                st.session_state.page = "welcome"
+                st.rerun()
+        else:
+            if st.button("New check-in", type="primary"):
+                reset_quiz("quiz")
+                st.rerun()
+            sign_out_button()
 
-    if "demo_feedback" in st.session_state and st.session_state.demo_feedback:
-        st.success(st.session_state.demo_feedback)
-        st.session_state.demo_feedback = None
-
-    history = get_user_history(st.session_state.user_id)
-
-    if len(history) >= 2:
-        df = pd.DataFrame(history)
-        df_melted = df.melt(
-            id_vars=["date"],
-            value_vars=["Depression", "Anxiety", "Stress"],
-            var_name="Subscale",
-            value_name="Score",
-        )
-        fig = px.line(
-            df_melted,
-            x="date",
-            y="Score",
-            color="Subscale",
-            markers=True,
-            color_discrete_map={
-                "Depression": "#2A6F7B",
-                "Anxiety": "#D97706",
-                "Stress": "#DC2626",
-            },
-        )
-        fig.update_layout(
-            yaxis_range=[0, 42],
-            xaxis_title="Check-In Timestamp",
-            yaxis_title="DASS-21 Score (Multiplied)",
-            legend_title="",
-            margin=dict(l=10, r=10, t=20, b=10),
-        )
-        st.plotly_chart(fig, use_container_width=True)
-    elif len(history) == 1:
-        st.caption("1 check-in recorded so far. Complete a second check-in (or click 'Seed 4-Week Demo Data' below) to view your trend line.")
-    else:
-        st.caption("No check-in history found for this User ID yet.")
-
-    # Bottom Navigation & Demo Seeder
-    nav1, nav2, nav3 = st.columns(3)
-    with nav1:
-        if st.button("Take New Check-In", type="primary", use_container_width=True):
-            reset_quiz("quiz")
-            st.rerun()
-    with nav2:
-        if st.button("Seed 4-Week Demo Data", use_container_width=True):
-            added = seed_demo_history(st.session_state.user_id)
-            if added:
-                st.session_state.demo_feedback = "📈 Added 4 prior weeks of sample history (-28d, -21d, -14d, -7d) to your chart!"
-            else:
-                st.session_state.demo_feedback = "ℹ️ Multi-week sample history is already loaded for this user."
-            st.rerun()
-    with nav3:
-        if st.button("← Change User", use_container_width=True):
-            st.session_state.page = "welcome"
-            st.rerun()
+    if not (res and res["score_data"]["crisis_alert"]):
+        helplines_link()

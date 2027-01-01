@@ -1,0 +1,28 @@
+[server]
+enableStaticServing = true
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#1D4787"
+backgroundColor = "#E8EFF6"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#16243B"
+linkColor = "#1D4787"
+borderColor = "#8FA3BD"
+baseRadius = "4px"
+buttonRadius = "4px"
+font = "'Atkinson Hyperlegible Next', sans-serif"
+headingFont = "'Atkinson Hyperlegible Next', sans-serif"
+baseFontSize = 17
+
+[[theme.fontFaces]]
+family = "Atkinson Hyperlegible Next"
+url = "app/static/atkinson-hyperlegible-next.woff2"
+weight = "200 800"
+style = "normal"

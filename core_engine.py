@@ -1,9 +1,5 @@
-import json
-import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, List, Optional
-
-DB_PATH = "dass_data.db"
 
 # Official DASS-21 Items & Subscale Mapping (D = Depression, A = Anxiety, S = Stress)
 DASS_21_ITEMS = [
@@ -51,7 +47,7 @@ SUBSCALE_TIPS = {
 
 CRISIS_RESOURCES = {
     "message": (
-        "Your responses indicate severe distress. This tool tracks wellness patterns and is not a medical diagnosis—"
+        "Your responses indicate severe distress. This tool tracks wellness patterns and is not a medical diagnosis, so "
         "please consider reaching out to a mental health professional or a confidential support line today."
     ),
     "helplines": [
@@ -199,7 +195,7 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
 
     if total_seconds < 35.0 or max_fast_streak >= 5:
         flags.append(
-            f"Rapid completion pace ({total_seconds}s total) — some statements may have been skipped without full reading."
+            f"You finished in {total_seconds:.0f} seconds, which is faster than most people can read the statements."
         )
 
     same_streak = 1
@@ -214,11 +210,11 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
 
     if max_nonzero_streak >= 7:
         flags.append(
-            f"Repeated identical option ({max_nonzero_streak} times in a row) — check whether each statement was evaluated individually."
+            f"You gave the same answer {max_nonzero_streak} times in a row."
         )
     elif all(a == 0 for a in clean_answers) and total_seconds < 35.0:
         flags.append(
-            "All items were marked '0' at a very rapid pace — consider retaking slowly if you didn't read each statement."
+            "Every answer was 0."
         )
 
     has_cycle = False
@@ -236,7 +232,7 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
 
     if has_cycle:
         flags.append(
-            "Repeating rhythmic selection pattern detected across consecutive questions."
+            "Your answers follow a repeating pattern."
         )
 
     twin_pairs = [(0, 11), (2, 15), (10, 17)]
@@ -245,7 +241,7 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
     )
     if severe_mismatches >= 2:
         flags.append(
-            "Opposite answers (0 vs. 3) appeared across closely related statements — responses may reflect inconsistent reading."
+            "Some statements that mean nearly the same thing got opposite answers."
         )
 
     if len(flags) == 0:
@@ -324,7 +320,7 @@ def check_reliable_change(
     if not previous_scores:
         return {
             "cadence_label": "Baseline Session",
-            "notes": ["Baseline recorded. Check in daily during high-stress periods or weekly for long-term tracking."],
+            "notes": ["This is your first check-in, so there is nothing to compare yet. Come back in a week to see what has changed."],
         }
 
     cadence_label = "Check-In Comparison"
@@ -337,7 +333,7 @@ def check_reliable_change(
             days = delta.days
             if days == 0:
                 cadence_label = "Same-Day Check-In Comparison"
-                time_phrase = "since your earlier check-in today (reflecting short-term mood shifts)"
+                time_phrase = "since your earlier check-in today"
             elif days == 1:
                 cadence_label = "Daily Check-In Comparison"
                 time_phrase = "since yesterday"
@@ -355,9 +351,9 @@ def check_reliable_change(
     for sub in ["Depression", "Anxiety", "Stress"]:
         diff = current_scores[sub] - previous_scores[sub]
         if diff >= RELIABLE_CHANGE_POINTS:
-            insights.append(f"⚠️ **{sub}** increased by **+{diff} points** {time_phrase} (meaningful upward shift).")
+            insights.append(f"**{sub}** went up by {diff} points {time_phrase}.")
         elif diff <= -RELIABLE_CHANGE_POINTS:
-            insights.append(f"✅ **{sub}** dropped by **{abs(diff)} points** {time_phrase} (meaningful improvement).")
+            insights.append(f"**{sub}** went down by {abs(diff)} points {time_phrase}.")
 
     if not insights:
         insights.append(f"No meaningful change {time_phrase} (each score moved by less than {RELIABLE_CHANGE_POINTS} points).")
@@ -366,120 +362,3 @@ def check_reliable_change(
         "cadence_label": cadence_label,
         "notes": insights,
     }
-
-
-# --- SQLITE DATABASE MEMORY (API-READY SCHEMA) ---
-
-def init_db(db_path: str = DB_PATH) -> None:
-    """Creates the SQLite database and sessions table if they don't exist yet."""
-    conn = sqlite3.connect(db_path)
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS assessments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id TEXT NOT NULL,
-            source TEXT DEFAULT 'web',
-            created_at TEXT NOT NULL,
-            depression INTEGER NOT NULL,
-            anxiety INTEGER NOT NULL,
-            stress INTEGER NOT NULL,
-            reflection_note TEXT,
-            hesitation_json TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
-
-
-def save_assessment(
-    user_id: str,
-    scores: Dict[str, int],
-    reflection_note: str = "",
-    hesitation_items: Optional[List[Dict]] = None,
-    source: str = "web",
-    created_at: Optional[str] = None,
-    db_path: str = DB_PATH,
-) -> None:
-    """Saves a completed assessment to SQLite."""
-    init_db(db_path)
-    timestamp = created_at or datetime.now().strftime("%Y-%m-%d %H:%M")
-    conn = sqlite3.connect(db_path)
-    cur = conn.cursor()
-    cur.execute(
-        """
-        INSERT INTO assessments (user_id, source, created_at, depression, anxiety, stress, reflection_note, hesitation_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            user_id.strip().lower(),
-            source,
-            timestamp,
-            scores["Depression"],
-            scores["Anxiety"],
-            scores["Stress"],
-            reflection_note,
-            json.dumps(hesitation_items or []),
-        ),
-    )
-    conn.commit()
-    conn.close()
-
-
-def get_user_history(user_id: str, db_path: str = DB_PATH) -> List[Dict]:
-    """Fetches all past assessments for a user ordered chronologically."""
-    init_db(db_path)
-    conn = sqlite3.connect(db_path)
-    cur = conn.cursor()
-    cur.execute(
-        """
-        SELECT created_at, depression, anxiety, stress, reflection_note, hesitation_json, source
-        FROM assessments
-        WHERE user_id = ?
-        ORDER BY created_at ASC
-        """,
-        (user_id.strip().lower(),),
-    )
-    rows = cur.fetchall()
-    conn.close()
-
-    history = []
-    for row in rows:
-        history.append({
-            "date": row[0],
-            "Depression": row[1],
-            "Anxiety": row[2],
-            "Stress": row[3],
-            "reflection_note": row[4],
-            "hesitations": json.loads(row[5]) if row[5] else [],
-            "source": row[6],
-        })
-    return history
-
-
-def seed_demo_history(user_id: str = "demo_user", db_path: str = DB_PATH) -> bool:
-    """
-    Backfills 4 prior weekly check-ins (-28d, -21d, -14d, -7d) whenever the user
-    doesn't already have multi-week history—even if they ran multiple tests today.
-    """
-    existing = get_user_history(user_id, db_path)
-    cutoff = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d %H:%M")
-    if any(row["date"] <= cutoff for row in existing):
-        return False
-
-    now = datetime.now()
-    sample_weeks = [
-        {"days_ago": 28, "scores": {"Depression": 16, "Anxiety": 14, "Stress": 24}, "note": "Midterm deadlines piling up and not sleeping well."},
-        {"days_ago": 21, "scores": {"Depression": 18, "Anxiety": 16, "Stress": 26}, "note": "Feeling burned out and overwhelmed with exams."},
-        {"days_ago": 14, "scores": {"Depression": 12, "Anxiety": 10, "Stress": 18}, "note": "Finished exams, catching up on sleep."},
-        {"days_ago": 7,  "scores": {"Depression": 8,  "Anxiety": 6,  "Stress": 12}, "note": "Feeling much calmer and more hopeful this week."},
-    ]
-    for entry in sample_weeks:
-        dt = (now - timedelta(days=entry["days_ago"])).strftime("%Y-%m-%d %H:%M")
-        save_assessment(
-            user_id=user_id,
-            scores=entry["scores"],
-            reflection_note=entry["note"],
-            created_at=dt,
-            db_path=db_path,
-        )
-    return True

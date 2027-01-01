@@ -1,3 +1,4 @@
 __pycache__/
 *.pyc
 dass_data.db
+.streamlit/secrets.toml

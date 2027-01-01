@@ -36,8 +36,8 @@ h2 {{ font-size: 1.4rem !important; font-weight: 700 !important; }}
 .mp-muted {{ color: {MUTED}; margin: 0; }}
 
 /* Buttons: comfortable touch targets */
-.stButton button, .stPopover button {{ min-height: 3rem; }}
-.stButton button p {{ font-weight: 600; }}
+.stButton button, .stFormSubmitButton button, .stPopover button {{ min-height: 3rem; }}
+.stButton button p, .stFormSubmitButton button p {{ font-weight: 600; }}
 
 /* One box per question */
 .mp-boxes {{ display: grid; grid-template-columns: repeat(21, 1fr); gap: 3px; margin: .25rem 0 1rem; }}

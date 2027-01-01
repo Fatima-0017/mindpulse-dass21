@@ -58,6 +58,8 @@ if "timings" not in st.session_state:
     st.session_state.timings = [0.0] * 21
 if "q_start_time" not in st.session_state:
     st.session_state.q_start_time = time.time()
+if "replaces" not in st.session_state:
+    st.session_state.replaces = None  # id of the check-in being retaken
 if "latest_result" not in st.session_state:
     st.session_state.latest_result = None
 
@@ -68,6 +70,7 @@ def reset_quiz(target_page: str = "quiz"):
     st.session_state.timings = [0.0] * 21
     st.session_state.q_start_time = time.time()
     st.session_state.note = ""
+    st.session_state.replaces = None
     st.session_state.page = target_page
 
 
@@ -132,15 +135,26 @@ def load_history():
         return None
 
 
-def store_check_in(check_in) -> bool:
+def store_check_in(check_in):
+    """Saves a check-in, in place of the one being retaken if any. Returns its id, or None if it failed."""
+    replaces = st.session_state.replaces
     if is_guest():
-        st.session_state.guest_check_ins.append(check_in)
-        return True
+        kept = [c for c in st.session_state.guest_check_ins if c["id"] != replaces]
+        new_id = time.time()
+        st.session_state.guest_check_ins = [*kept, {**check_in, "id": new_id}]
+        return new_id
     try:
-        storage.save_check_in(st.session_state.account["id"], check_in)
+        return storage.save_check_in(st.session_state.account["id"], check_in, replaces)
     except SQLAlchemyError:
-        return False
-    return True
+        return None
+
+
+def retake_button():
+    if st.button("Retake it slowly", help="Your new answers replace these."):
+        check_in_id = st.session_state.latest_result["check_in_id"]
+        reset_quiz("quiz")
+        st.session_state.replaces = check_in_id
+        st.rerun()
 
 
 def attempt(action, *args) -> bool:
@@ -387,8 +401,9 @@ elif st.session_state.page == "reflection":
         prior_history = load_history()
         previous_scores = None
         previous_date = None
-        if prior_history:
-            last = prior_history[-1]
+        earlier = [c for c in prior_history or [] if c["id"] != st.session_state.replaces]
+        if earlier:
+            last = earlier[-1]
             previous_scores = {sub: last[sub] for sub in SUBSCALES}
             previous_date = last["date"]
 
@@ -396,7 +411,7 @@ elif st.session_state.page == "reflection":
         hesitations = analyze_hesitation(st.session_state.timings, min_seconds=8.0)
 
         # The results, and the support details if needed, show even if saving fails.
-        saved = store_check_in(
+        check_in_id = store_check_in(
             storage.make_check_in(score_data["scores"], reflection_note, hesitations)
         )
 
@@ -404,7 +419,7 @@ elif st.session_state.page == "reflection":
             "score_data": score_data,
             "previous_scores": previous_scores,
             "history_loaded": prior_history is not None,
-            "saved": saved,
+            "check_in_id": check_in_id,
             "hesitations": hesitations,
             "reflection_data": analyze_reflection(reflection_note),
             "quality_data": analyze_response_quality(
@@ -451,34 +466,43 @@ elif st.session_state.page == "results":
 
         if is_guest():
             st.caption("You're a guest, so these results are gone once you close or refresh the page.")
-        elif not res["saved"]:
+        elif res["check_in_id"] is None:
             st.warning("This check-in couldn't be saved, so it won't appear in your history.")
 
         if not quality["is_valid"]:
             with st.container(border=True):
-                st.write("**These scores may be off.** " + " ".join(quality["flags"]))
-                if st.button("Retake it slowly"):
-                    reset_quiz("quiz")
-                    st.rerun()
+                st.write(
+                    "**These scores may not mean much.** " + " ".join(quality["flags"])
+                    + " The scores only work if each answer fits your week."
+                )
+                retake_button()
+        elif quality["all_same"]:
+            # Possible for a good week, so this asks rather than warns.
+            st.write(
+                "You gave every statement the same answer. If that's how your week was, these results are right. "
+                "If you were only clicking through, take it again when you have a few minutes."
+            )
+            retake_button()
 
         score_scales(score_data["scores"], score_data["severities"], res["previous_scores"])
 
-        st.header("Since last time", anchor=False)
-        if res["history_loaded"]:
-            for note in res["rci_data"]["notes"]:
-                st.write(note)
-        else:
-            st.write("Your earlier check-ins couldn't be loaded, so there is no comparison this time.")
+        # Careless answers can't show a change, a good week or a statement worth a second thought.
+        if quality["is_valid"]:
+            st.header("Since last time", anchor=False)
+            if res["history_loaded"]:
+                for note in res["rci_data"]["notes"]:
+                    st.write(note)
+            else:
+                st.write("Your earlier check-ins couldn't be loaded, so there is no comparison this time.")
 
-        st.header("Something to try", anchor=False)
-        show_tip(score_data["primary_focus"])
+        if quality["is_valid"] or score_data["primary_focus"] != "Balanced":
+            st.header("Something to try", anchor=False)
+            show_tip(score_data["primary_focus"])
 
-        if res["hesitations"]:
+        if res["hesitations"] and quality["is_valid"] and not quality["all_same"]:
             st.header("Where you paused", anchor=False)
-            st.write("You spent longest on these. They may be worth a second thought.")
-            st.markdown(
-                "\n".join(f"- {h['text']} ({h['seconds']:.0f} seconds)" for h in res["hesitations"])
-            )
+            st.write("You took longer over these than the rest. They may be worth a second thought.")
+            st.markdown("\n".join(f"- {h['text']}" for h in res["hesitations"]))
 
         if res["reflection_data"]["matched_keywords"]:
             st.header("In your note", anchor=False)

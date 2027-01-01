@@ -330,9 +330,14 @@ def make_check_in(
     }
 
 
-def save_check_in(account_id: str, check_in: Dict) -> None:
+def save_check_in(account_id: str, check_in: Dict, replaces: Optional[int] = None) -> int:
+    """Saves a check-in and returns its id. A retake removes the one it replaces."""
     with get_engine().begin() as conn:
-        conn.execute(
+        if replaces is not None:
+            conn.execute(
+                check_ins.delete().where(check_ins.c.id == replaces, check_ins.c.account_id == account_id)
+            )
+        result = conn.execute(
             check_ins.insert().values(
                 account_id=account_id,
                 created_at=check_in["date"],
@@ -343,6 +348,7 @@ def save_check_in(account_id: str, check_in: Dict) -> None:
                 hesitation_json=json.dumps(check_in["hesitations"]),
             )
         )
+    return result.inserted_primary_key[0]
 
 
 def get_history(account_id: str) -> List[Dict]:
@@ -355,6 +361,7 @@ def get_history(account_id: str) -> List[Dict]:
         ).all()
     return [
         {
+            "id": row.id,
             "date": row.created_at,
             "Depression": row.depression,
             "Anxiety": row.anxiety,

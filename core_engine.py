@@ -1,5 +1,6 @@
 import re
 from datetime import datetime
+from statistics import median
 from typing import Dict, List, Optional
 
 # Official DASS-21 Items & Subscale Mapping (D = Depression, A = Anxiety, S = Stress)
@@ -182,21 +183,25 @@ def calculate_scores(answers: List[int], note: str = "") -> Dict:
     }
 
 
-def check_live_rushing(timings: List[float], current_idx: int, min_sec: float = 1.2) -> bool:
-    """
-    Mid-quiz check: returns True if the user clicked through the last 5 items
-    faster than human reading speed (< 1.2s each).
-    """
-    if current_idx < 5:
-        return False
-    recent = timings[current_idx - 5 : current_idx]
-    return len(recent) == 5 and all(0 < t < min_sec for t in recent)
+# Shortest believable time to read a statement, choose an answer and press Next. It allows a fast
+# 300 words a minute plus 1.5 seconds. Times are measured on the server, so they include the
+# network delay; a lower limit would miss people who click straight through.
+MIN_SECONDS = [1.5 + 0.2 * len(item["text"].split()) for item in DASS_21_ITEMS]
+
+
+def _too_fast(timings: List[float]) -> List[bool]:
+    return [0 < seconds < shortest for seconds, shortest in zip(timings, MIN_SECONDS)]
+
+
+def check_live_rushing(timings: List[float], current_idx: int) -> bool:
+    """Mid-quiz check: True if the last 5 statements were all answered too fast to be read."""
+    return current_idx >= 5 and all(_too_fast(timings)[current_idx - 5 : current_idx])
 
 
 def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
     """
     Evaluates Insufficient Effort Responding (IER) across 4 psychometric signals:
-    1. Impossible reading speed (< 35s total or 5+ consecutive clicks < 1.2s)
+    1. Most statements answered faster than they can be read (one long pause does not hide this)
     2. Straightlining (7+ identical non-zero responses in a row, or rushed all-zeros)
     3. Repeating click patterns (e.g., 1-2-1-2 or 0-1-2-3) that run for 10 or more answers
     4. Semantic twin inconsistency across closely related DASS-21 pairs
@@ -205,19 +210,9 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
     total_seconds = round(sum(timings), 1)
     flags = []
 
-    fast_streak = 0
-    max_fast_streak = 0
-    for t in timings:
-        if 0 < t < 1.2:
-            fast_streak += 1
-            max_fast_streak = max(max_fast_streak, fast_streak)
-        else:
-            fast_streak = 0
-
-    if total_seconds < 35.0 or max_fast_streak >= 5:
-        flags.append(
-            f"You finished in {total_seconds:.0f} seconds, which is faster than most people can read the statements."
-        )
+    rushed = sum(_too_fast(timings)) > len(timings) / 2
+    if rushed:
+        flags.append("You answered most statements faster than they can be read.")
 
     same_streak = 1
     max_nonzero_streak = 0
@@ -233,10 +228,8 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
         flags.append(
             f"You gave the same answer {max_nonzero_streak} times in a row."
         )
-    elif all(a == 0 for a in clean_answers) and total_seconds < 35.0:
-        flags.append(
-            "Every answer was 0."
-        )
+    elif rushed and all(a == 0 for a in clean_answers):
+        flags.append("Every answer was 0.")
 
     # Short repeats turn up by chance in honest answers, so a pattern has to run for 10 or more.
     has_cycle = any(
@@ -268,6 +261,7 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
 
     return {
         "is_valid": len(flags) == 0,
+        "all_same": len(set(clean_answers)) == 1,
         "confidence_label": confidence,
         "flags": flags,
         "total_seconds": total_seconds,
@@ -275,22 +269,27 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
 
 
 def analyze_hesitation(timings: List[float], min_seconds: float = 8.0) -> List[Dict]:
-    """Identifies up to 2 questions where the user paused significantly longer than usual."""
+    """
+    Up to 2 statements the person clearly slowed down on, judged against their own usual pace
+    and the statement's length. Over 2 minutes more likely means they stepped away.
+    """
     if len(timings) != 21:
         return []
 
+    pace = median(seconds / shortest for seconds, shortest in zip(timings, MIN_SECONDS))
     paired = []
-    for item, sec in zip(DASS_21_ITEMS, timings):
-        if sec >= min_seconds:
-            paired.append({
+    for item, sec, shortest in zip(DASS_21_ITEMS, timings, MIN_SECONDS):
+        ratio = sec / shortest
+        if min_seconds <= sec <= 120 and ratio >= 2.5 * pace:
+            paired.append((ratio, {
                 "id": item["id"],
                 "subscale": item["subscale"],
                 "text": item["text"],
                 "seconds": round(sec, 1),
-            })
+            }))
 
-    paired.sort(key=lambda x: x["seconds"], reverse=True)
-    return paired[:2]
+    paired.sort(key=lambda pair: pair[0], reverse=True)
+    return [found for _, found in paired[:2]]
 
 
 def _mentions(text: str, keyword: str, skip_negated: bool) -> bool:

@@ -5,6 +5,7 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+import mailer
 import storage
 from core_engine import (
     CRISIS_RESOURCES,
@@ -25,6 +26,8 @@ ANSWER_LABELS = {
     3: "**3** Applied to me very much, or most of the time",
 }
 
+GUEST = {"id": None, "name": "Guest", "email": None}
+
 # --- PAGE CONFIG & INITIALIZATION ---
 st.set_page_config(
     page_title="MindPulse: DASS-21 check-in",
@@ -37,7 +40,13 @@ apply_styles()
 if "page" not in st.session_state:
     st.session_state.page = "welcome"
 if "account" not in st.session_state:
-    st.session_state.account = None  # {"id", "username"} once signed in
+    st.session_state.account = None  # {"id", "name", "email"} once signed in, or GUEST
+if "guest_check_ins" not in st.session_state:
+    st.session_state.guest_check_ins = []  # kept only until the page is closed
+if "note" not in st.session_state:
+    st.session_state.note = ""
+if "reset_email" not in st.session_state:
+    st.session_state.reset_email = None  # where a reset code was sent
 if "q_index" not in st.session_state:
     st.session_state.q_index = 0
 if "answers" not in st.session_state:
@@ -55,19 +64,29 @@ def reset_quiz(target_page: str = "quiz"):
     st.session_state.answers = [None] * 21
     st.session_state.timings = [0.0] * 21
     st.session_state.q_start_time = time.time()
+    st.session_state.note = ""
     st.session_state.page = target_page
 
 
-def top_bar(can_stop: bool = False):
-    """App name on the left and, during a check-in, a way out on the right."""
+def go_to(page: str):
+    st.session_state.page = page
+    st.rerun()
+
+
+def top_bar(home: bool = True, in_check_in: bool = False):
+    """App name on the left and a way home on the right."""
     with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
         st.html('<p class="mp-name">MindPulse</p>', width="content")
-        if can_stop:
-            with st.popover("Stop", width="content"):
+        if in_check_in:
+            with st.popover("Home", width="content"):
                 st.write("Your answers so far won't be saved.")
                 if st.button("Leave check-in", width="stretch"):
                     reset_quiz("welcome")
                     st.rerun()
+        elif home and st.button("Home"):
+            st.session_state.latest_result = None
+            st.session_state.reset_email = None
+            go_to("welcome")
 
 
 def helplines_link():
@@ -75,76 +94,98 @@ def helplines_link():
         helpline_list(CRISIS_RESOURCES["helplines"])
 
 
+def is_guest() -> bool:
+    return st.session_state.account is not None and st.session_state.account["id"] is None
+
+
 def load_history():
-    """The signed-in person's check-ins, oldest first, or None if they can't be loaded."""
+    """This person's check-ins, oldest first, or None if they can't be loaded."""
+    if is_guest():
+        return st.session_state.guest_check_ins
     try:
         return storage.get_history(st.session_state.account["id"])
     except SQLAlchemyError:
         return None
 
 
-def account_form(key: str, label: str, action, note: str = ""):
-    """Nickname and password form that signs the person in when `action` succeeds."""
-    with st.form(key):
-        nickname = st.text_input("Nickname", key=f"{key}_name")
-        password = st.text_input("Password", type="password", key=f"{key}_password")
-        if note:
-            st.caption(note)
-        submitted = st.form_submit_button(label, type="primary")
-    if submitted:
-        try:
-            st.session_state.account = action(nickname, password)
-        except storage.AccountError as problem:
-            st.error(str(problem))
-        except SQLAlchemyError:
-            st.error("Accounts can't be reached right now. Please try again in a minute.")
-        else:
-            st.rerun()
+def store_check_in(check_in) -> bool:
+    if is_guest():
+        st.session_state.guest_check_ins.append(check_in)
+        return True
+    try:
+        storage.save_check_in(st.session_state.account["id"], check_in)
+    except SQLAlchemyError:
+        return False
+    return True
 
 
-def sign_out_button():
-    if st.button("Sign out"):
+def attempt(action, *args) -> bool:
+    """Runs an account action and shows what went wrong, if anything."""
+    try:
+        result = action(*args)
+    except storage.AccountError as problem:
+        st.error(str(problem))
+    except mailer.MailError:
+        st.error("The email couldn't be sent. Please try again later.")
+    except SQLAlchemyError:
+        st.error("Accounts can't be reached right now. Please try again in a minute.")
+    else:
+        if result is not None:
+            st.session_state.account = result
+        return True
+    return False
+
+
+def sign_out_button(label: str = "Sign out"):
+    if st.button(label):
         st.session_state.clear()
         st.rerun()
 
 
 # --- SCREEN 1: WELCOME ---
 if st.session_state.page == "welcome":
-    top_bar()
+    top_bar(home=False)
     st.title("How has your past week been?", anchor=False)
     st.write(
         "Answer 21 short statements about the last seven days. You'll see where you stand on "
         "depression, anxiety and stress, and how that changes each time you come back."
     )
 
-    if st.session_state.account:
-        st.write(f"Signed in as **{st.session_state.account['username']}**")
+    account = st.session_state.account
+    if account is None:
+        with st.container(horizontal=True):
+            if st.button("Sign in", type="primary"):
+                go_to("account")
+            if st.button("Use as guest"):
+                st.session_state.account = GUEST
+                reset_quiz("quiz")
+                st.rerun()
+        st.caption(
+            "Sign in to keep your check-ins and see how they change. "
+            "As a guest, nothing is saved after you close or refresh the page."
+        )
+        if st.button("Look at an example history", type="tertiary"):
+            go_to("results")
+    else:
+        if is_guest():
+            st.write("You're using MindPulse as a **guest**. Nothing is saved after you close or refresh the page.")
+        else:
+            st.write(f"Signed in as **{account['name']}**")
         with st.container(horizontal=True):
             start = st.button("Start check-in", type="primary")
             view_history = st.button("See my history")
-            sign_out_button()
+            sign_out_button("Leave guest mode" if is_guest() else "Sign out")
         if start or view_history:
             st.session_state.latest_result = None
             reset_quiz("quiz" if start else "results")
             st.rerun()
-    else:
-        if storage.is_temporary():
-            st.warning("No online database is connected, so check-ins may be lost when the app restarts.")
-        sign_in_tab, create_tab = st.tabs(["Sign in", "Create account"])
-        with sign_in_tab:
-            account_form("sign_in", "Sign in", storage.sign_in)
-        with create_tab:
-            account_form(
-                "create_account",
-                "Create account",
-                storage.create_account,
-                f"Use at least {storage.MIN_PASSWORD_LENGTH} characters. A forgotten password can't be "
-                "reset, so keep it somewhere safe. Other visitors can't see your check-ins, but the "
-                "people who run this app can access its database.",
-            )
-        if st.button("Look at an example history", type="tertiary"):
-            st.session_state.page = "results"
-            st.rerun()
+        if not is_guest() and not account["email"]:
+            with st.form("add_email"):
+                st.write("Add your email so you can reset your password if you forget it.")
+                email = st.text_input("Email", key="add_email_address")
+                submitted = st.form_submit_button("Save email")
+            if submitted and attempt(storage.add_email, account["id"], email):
+                st.rerun()
 
     st.divider()
     st.write(
@@ -154,12 +195,90 @@ if st.session_state.page == "welcome":
     helplines_link()
 
 
+# --- SIGN IN & CREATE ACCOUNT ---
+elif st.session_state.page == "account":
+    top_bar()
+    st.title("Your account", anchor=False)
+    if storage.is_temporary():
+        st.warning("No online database is connected, so check-ins may be lost when the app restarts.")
+
+    sign_in_tab, create_tab = st.tabs(["Sign in", "Create account"])
+    with sign_in_tab:
+        with st.form("sign_in"):
+            login = st.text_input(
+                "Email",
+                key="sign_in_email",
+                help="If you made your account with a nickname, enter that instead.",
+            )
+            password = st.text_input("Password", type="password", key="sign_in_password")
+            submitted = st.form_submit_button("Sign in", type="primary")
+        if submitted and attempt(storage.sign_in, login, password):
+            go_to("welcome")
+        if st.button("Forgot password?", type="tertiary"):
+            go_to("reset")
+    with create_tab:
+        with st.form("create_account"):
+            email = st.text_input("Email", key="create_account_email")
+            password = st.text_input("Password", type="password", key="create_account_password")
+            st.caption(
+                f"Use at least {storage.MIN_PASSWORD_LENGTH} characters. Other visitors can't see your "
+                "check-ins, but the people who run this app can access its database."
+            )
+            submitted = st.form_submit_button("Create account", type="primary")
+        if submitted and attempt(storage.create_account, email, password):
+            go_to("welcome")
+
+
+# --- FORGOT PASSWORD ---
+elif st.session_state.page == "reset":
+    top_bar()
+    sent_to = st.session_state.reset_email
+    ready = mailer.is_set_up()
+    st.title("Choose a new password" if ready else "Forgot password", anchor=False)
+    if not ready:
+        st.info("This feature is in progress. For now, you can create a new account or use MindPulse as a guest.")
+    elif sent_to is None:
+        with st.form("request_code"):
+            email = st.text_input("Email", key="reset_address")
+            st.caption("We'll email you a code.")
+            submitted = st.form_submit_button("Send code", type="primary")
+        if submitted:
+            with st.spinner("Sending"):
+                sent = attempt(storage.request_password_reset, email)
+            if sent:
+                st.session_state.reset_email = email
+                st.rerun()
+    else:
+        st.write(
+            f"If **{sent_to}** has an account, a code is on its way. Check your spam folder too. "
+            f"It works for {storage.RESET_CODE_SECONDS // 60} minutes, and you can ask for another "
+            f"after {storage.RESET_RESEND_SECONDS // 60} minutes."
+        )
+        with st.form("new_password"):
+            code = st.text_input("Code", key="reset_code")
+            password = st.text_input(
+                "New password",
+                type="password",
+                key="reset_password",
+                help=f"Use at least {storage.MIN_PASSWORD_LENGTH} characters.",
+            )
+            submitted = st.form_submit_button("Save and sign in", type="primary")
+        if submitted and attempt(storage.reset_password, sent_to, code, password):
+            st.session_state.reset_email = None
+            go_to("welcome")
+    if st.button("Back"):
+        if sent_to is None:
+            go_to("account")
+        st.session_state.reset_email = None
+        st.rerun()
+
+
 # --- SCREEN 2: ONE STATEMENT AT A TIME ---
 elif st.session_state.page == "quiz":
     idx = st.session_state.q_index
     item = DASS_21_ITEMS[idx]
 
-    top_bar(can_stop=True)
+    top_bar(in_check_in=True)
     question_boxes(idx, st.session_state.answers)
     st.html(f'<p class="mp-muted">{idx + 1} of 21. Over the past week:</p>')
 
@@ -183,7 +302,11 @@ elif st.session_state.page == "quiz":
     with st.container(key="nav"):
         col_back, col_next = st.columns([1, 2])
     with col_back:
-        if idx > 0 and st.button("Previous", width="stretch"):
+        if idx == 0:
+            if st.button("Back", width="stretch"):
+                reset_quiz("welcome")
+                st.rerun()
+        elif st.button("Previous", width="stretch"):
             st.session_state.answers[idx] = selected
             st.session_state.q_index -= 1
             st.session_state.q_start_time = time.time()
@@ -204,17 +327,27 @@ elif st.session_state.page == "quiz":
 
 # --- SCREEN 3: OPTIONAL NOTE ---
 elif st.session_state.page == "reflection":
-    top_bar(can_stop=True)
+    top_bar(in_check_in=True)
     st.title("Anything you want to add?", anchor=False)
     st.write("A sentence or two about what was going on this week. You can leave this empty.")
 
     reflection_note = st.text_area(
         "Your note",
+        value=st.session_state.note,
         placeholder="Exams, work, sleep, family, anything else",
         height=130,
     )
 
-    if st.button("See my results", type="primary"):
+    with st.container(horizontal=True):
+        back = st.button("Back")
+        see_results = st.button("See my results", type="primary")
+
+    if back:
+        st.session_state.note = reflection_note
+        st.session_state.q_start_time = time.time()
+        go_to("quiz")
+
+    if see_results:
         prior_history = load_history()
         previous_scores = None
         previous_date = None
@@ -226,14 +359,10 @@ elif st.session_state.page == "reflection":
         score_data = calculate_scores(st.session_state.answers)
         hesitations = analyze_hesitation(st.session_state.timings, min_seconds=8.0)
 
-        try:
-            storage.save_check_in(
-                st.session_state.account["id"],
-                storage.make_check_in(score_data["scores"], reflection_note, hesitations),
-            )
-            saved = True
-        except SQLAlchemyError:
-            saved = False  # still show the results, and the support details if needed
+        # The results, and the support details if needed, show even if saving fails.
+        saved = store_check_in(
+            storage.make_check_in(score_data["scores"], reflection_note, hesitations)
+        )
 
         st.session_state.latest_result = {
             "score_data": score_data,
@@ -260,13 +389,13 @@ elif st.session_state.page == "results":
     if res:
         now = datetime.now()
         st.title("Your results", anchor=False)
-        st.caption(f"{st.session_state.account['username']}, {now.day} {now:%B %Y}")
+        st.caption(f"{st.session_state.account['name']}, {now.day} {now:%B %Y}")
     elif is_example:
         st.title("Example history", anchor=False)
         st.caption("Sample data, to show what a few weeks of check-ins looks like.")
     else:
         st.title("Your history", anchor=False)
-        st.caption(st.session_state.account["username"])
+        st.caption(st.session_state.account["name"])
 
     if res:
         score_data = res["score_data"]
@@ -279,7 +408,9 @@ elif st.session_state.page == "results":
                 st.write(score_data["crisis_resources"]["message"])
                 helpline_list(score_data["crisis_resources"]["helplines"])
 
-        if not res["saved"]:
+        if is_guest():
+            st.caption("You're a guest, so these results are gone once you close or refresh the page.")
+        elif not res["saved"]:
             st.warning("This check-in couldn't be saved, so it won't appear in your history.")
 
         if not quality["is_valid"]:
@@ -330,13 +461,12 @@ elif st.session_state.page == "results":
     with st.container(horizontal=True):
         if is_example:
             if st.button("Start your own", type="primary"):
-                st.session_state.page = "welcome"
-                st.rerun()
+                go_to("welcome")
         else:
             if st.button("New check-in", type="primary"):
                 reset_quiz("quiz")
                 st.rerun()
-            sign_out_button()
+            sign_out_button("Leave guest mode" if is_guest() else "Sign out")
 
     if not (res and res["score_data"]["crisis_alert"]):
         helplines_link()

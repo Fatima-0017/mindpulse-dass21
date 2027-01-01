@@ -9,7 +9,8 @@ from unittest import mock
 from streamlit.testing.v1 import AppTest
 
 import storage
-from core_engine import calculate_scores, check_reliable_change
+from core_engine import SUBSCALE_TIPS, calculate_scores, check_reliable_change
+from tips import TIPS
 
 APP = str(Path(__file__).with_name("app.py"))
 
@@ -38,6 +39,11 @@ class ScoringTests(unittest.TestCase):
         self.assertIn("No meaningful change", notes(16))
         self.assertIn("went up", notes(18))
         self.assertIn("went down", notes(2))
+
+
+class TipTests(unittest.TestCase):
+    def test_every_result_has_an_activity(self):
+        self.assertEqual(set(TIPS), set(SUBSCALE_TIPS))
 
 
 def page_text(at):

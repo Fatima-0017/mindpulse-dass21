@@ -61,6 +61,18 @@ CRISIS_RESOURCES = {
     ],
 }
 
+# Item 21 ("I felt that life was meaningless") offers support on its own, whatever the subscale totals.
+SUPPORT_ITEM_ID = 21
+SUPPORT_ITEM_MIN_ANSWER = 2
+SUPPORT_ITEM_MESSAGE = (
+    "You said that life has felt meaningless this past week. That can be a heavy thing to carry, and you don't "
+    "have to carry it alone. Please consider talking to someone you trust, a mental health professional, or a "
+    "confidential support line today."
+)
+
+# Reliable change is 4 raw points per subscale; scores here are doubled (0-42), so the cut-off is 8.
+RELIABLE_CHANGE_POINTS = 8
+
 
 def get_severity(subscale: str, score: int) -> str:
     """Returns official DASS-21 severity label (using multiplied 0-42 scores)."""
@@ -128,9 +140,20 @@ def calculate_scores(answers: List[int]) -> Dict:
 
     primary_focus = "Balanced" if severity_rank[severities[highest_sub]] == 0 else highest_sub
 
-    crisis_alert = any(
+    severe_score = any(
         severities[sub] in ("Severe", "Extremely Severe") for sub in scores
     )
+    support_item_raised = any(
+        item["id"] == SUPPORT_ITEM_ID and int(val) >= SUPPORT_ITEM_MIN_ANSWER
+        for item, val in zip(DASS_21_ITEMS, answers)
+    )
+    crisis_alert = severe_score or support_item_raised
+
+    crisis_resources = None
+    if severe_score:
+        crisis_resources = CRISIS_RESOURCES
+    elif support_item_raised:
+        crisis_resources = {**CRISIS_RESOURCES, "message": SUPPORT_ITEM_MESSAGE}
 
     return {
         "scores": scores,
@@ -138,7 +161,7 @@ def calculate_scores(answers: List[int]) -> Dict:
         "primary_focus": primary_focus,
         "recommended_tip": SUBSCALE_TIPS[primary_focus],
         "crisis_alert": crisis_alert,
-        "crisis_resources": CRISIS_RESOURCES if crisis_alert else None,
+        "crisis_resources": crisis_resources,
     }
 
 
@@ -296,7 +319,7 @@ def check_reliable_change(
 ) -> Dict:
     """
     Adapts comparison framing to the actual check-in cadence (same-day, daily, or weekly)
-    and evaluates Reliable Change Index (RCI >= 4 points on DASS-21 subscales).
+    and flags reliable change (RELIABLE_CHANGE_POINTS or more on the doubled 0-42 subscale scores).
     """
     if not previous_scores:
         return {
@@ -331,13 +354,13 @@ def check_reliable_change(
     insights = []
     for sub in ["Depression", "Anxiety", "Stress"]:
         diff = current_scores[sub] - previous_scores[sub]
-        if diff >= 4:
+        if diff >= RELIABLE_CHANGE_POINTS:
             insights.append(f"⚠️ **{sub}** increased by **+{diff} points** {time_phrase} (meaningful upward shift).")
-        elif diff <= -4:
+        elif diff <= -RELIABLE_CHANGE_POINTS:
             insights.append(f"✅ **{sub}** dropped by **{abs(diff)} points** {time_phrase} (meaningful improvement).")
 
     if not insights:
-        insights.append(f"Your scores are steady (within ±3 points {time_phrase}).")
+        insights.append(f"No meaningful change {time_phrase} (each score moved by less than {RELIABLE_CHANGE_POINTS} points).")
 
     return {
         "cadence_label": cadence_label,

@@ -12,7 +12,7 @@ import secrets
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Dict, List, Optional
 
@@ -305,6 +305,13 @@ def reset_password(email: str, code: str, new_password: str) -> Dict[str, Option
     return _public(row)
 
 
+def delete_account(account_id: str) -> None:
+    """Removes the account and every check-in saved under it."""
+    with get_engine().begin() as conn:
+        conn.execute(check_ins.delete().where(check_ins.c.account_id == account_id))
+        conn.execute(accounts.delete().where(accounts.c.id == account_id))
+
+
 # --- CHECK-INS ---
 def make_check_in(
     scores: Dict[str, int],
@@ -313,7 +320,8 @@ def make_check_in(
     created_at: Optional[datetime] = None,
 ) -> Dict:
     return {
-        "date": (created_at or datetime.now()).strftime("%Y-%m-%d %H:%M"),
+        # UTC; the app shows it in the person's own time zone.
+        "date": (created_at or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M"),
         "Depression": scores["Depression"],
         "Anxiety": scores["Anxiety"],
         "Stress": scores["Stress"],

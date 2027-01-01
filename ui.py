@@ -115,7 +115,7 @@ def helpline_list(helplines: List[str]) -> None:
     items = ""
     for line in helplines:
         text = re.sub(
-            r"\b0[\d-]{8,}\d\b",
+            r"\b(0[\d-]{8,}\d|1122)\b",
             lambda m: f'<a href="tel:{m[0].replace("-", "")}">{m[0]}</a>',
             escape(line),
         )

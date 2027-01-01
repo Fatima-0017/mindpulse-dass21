@@ -3,13 +3,20 @@ import os
 import re
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 from streamlit.testing.v1 import AppTest
 
 import storage
-from core_engine import SUBSCALE_TIPS, calculate_scores, check_reliable_change
+from core_engine import (
+    SUBSCALE_TIPS,
+    analyze_reflection,
+    analyze_response_quality,
+    calculate_scores,
+    check_reliable_change,
+)
 from tips import TIPS
 
 APP = str(Path(__file__).with_name("app.py"))
@@ -28,7 +35,7 @@ class ScoringTests(unittest.TestCase):
 
     def test_severe_score_still_offers_support(self):
         result = calculate_scores([3] * 20 + [0])
-        self.assertIn("severe distress", result["crisis_resources"]["message"])
+        self.assertIn("very hard", result["crisis_resources"]["message"])
 
     def test_change_needs_eight_points(self):
         before = {"Depression": 10, "Anxiety": 10, "Stress": 10}
@@ -41,13 +48,56 @@ class ScoringTests(unittest.TestCase):
         self.assertIn("went down", notes(2))
 
 
+class NoteTests(unittest.TestCase):
+    def test_worrying_note_offers_support_whatever_the_scores(self):
+        for note in ("I want to die", "I don\u2019t want to be here anymore", "main marna chahti hun"):
+            result = calculate_scores([0] * 21, note)
+            self.assertTrue(result["crisis_alert"], note)
+            self.assertIn("1122", result["crisis_resources"]["helplines"][0])
+        for note in ("", "Two exams, work is killing me", "I was dead tired"):
+            self.assertFalse(calculate_scores([0] * 21, note)["crisis_alert"], note)
+
+    def test_negated_words_are_not_read_as_positive(self):
+        for note in ("unhappy and not good", "I wasn't very calm"):
+            self.assertNotIn("Positive & Grounded", analyze_reflection(note)["themes"])
+        self.assertIn("Positive & Grounded", analyze_reflection("feeling calmer and good")["themes"])
+
+
+class AnswerCheckTests(unittest.TestCase):
+    def flags(self, answers, seconds=3.0):
+        return " ".join(analyze_response_quality(answers, [seconds] * 21)["flags"])
+
+    def test_careless_answers_are_flagged(self):
+        self.assertIn("faster than", self.flags([1, 0, 2] * 7, seconds=1.0))
+        self.assertIn("same answer", self.flags([2] * 21))
+        self.assertIn("repeating pattern", self.flags([1, 2] * 10 + [1]))
+        self.assertIn("repeating pattern", self.flags([0, 1, 2, 3] * 5 + [0]))
+
+    def test_careful_answers_are_not(self):
+        # Includes 0-1-0-1-0-1, a short run that turns up by chance.
+        self.assertEqual(self.flags([0, 1, 0, 1, 0, 1, 1, 2, 0, 0, 1, 2, 2, 0, 1, 1, 0, 2, 1, 0, 0]), "")
+
+
+class ChangeDateTests(unittest.TestCase):
+    def test_days_are_counted_by_the_calendar(self):
+        low = {"Depression": 0, "Anxiety": 0, "Stress": 0}
+        high = {**low, "Stress": 20}
+        now = datetime(2027, 1, 10, 9, 0)
+        for before, expected in [
+            ("2027-01-10 08:00", "earlier check-in today"),
+            ("2027-01-09 23:00", "since yesterday"),
+            ("2027-01-03 09:00", "over the past 7 days"),
+        ]:
+            self.assertIn(expected, check_reliable_change(high, low, before, now)["notes"][0])
+
+
 class TipTests(unittest.TestCase):
     def test_every_result_has_an_activity(self):
         self.assertEqual(set(TIPS), set(SUBSCALE_TIPS))
 
 
 def page_text(at):
-    return " ".join(m.value for m in at.markdown)
+    return " ".join([m.value for m in at.markdown] + [h.proto.body for h in at.get("html")])
 
 
 def create_account(at, email, password="correct horse"):
@@ -194,7 +244,7 @@ class PasswordResetTests(DatabaseTestCase):
         at.text_input(key="reset_password").set_value("a new password")
         button(at, "Save and sign in").click().run()
         self.assertFalse(at.exception)
-        self.assertIn("Signed in as **ana@example.com**", page_text(at))
+        self.assertIn("Signed in as <strong>ana@example.com<", page_text(at))
         storage.sign_in("ana@example.com", "a new password")
         with self.assertRaises(storage.AccountError):
             storage.sign_in("ana@example.com", "correct horse")
@@ -262,6 +312,22 @@ class HistoryTests(DatabaseTestCase):
         sign_in(again, "ana@example.com")
         button(again, "my history").click().run()
         self.assertIn("one check-in so far", page_text(again))
+
+    def test_deleting_an_account_removes_only_its_own_data(self):
+        kept = storage.create_account("ben@example.com", "correct horse")
+        storage.save_check_in(kept["id"], storage.make_check_in({"Depression": 2, "Anxiety": 2, "Stress": 2}))
+        at = self.open_app()
+        create_account(at, "ana@example.com")
+        button(at, "Start").click().run()
+        complete_check_in(at)
+        button(at, "Home").click().run()
+        button(at, "Delete everything").click().run()
+        self.assertFalse(at.exception)
+        self.assertIn("deleted", at.success[0].value)
+        self.assertEqual(len(storage.get_history(kept["id"])), 1)
+        with storage.get_engine().connect() as conn:
+            self.assertEqual(len(conn.execute(storage.accounts.select()).all()), 1)
+            self.assertEqual(len(conn.execute(storage.check_ins.select()).all()), 1)
 
     def test_sign_out_clears_results(self):
         at = self.open_app()

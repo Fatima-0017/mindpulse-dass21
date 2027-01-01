@@ -1,6 +1,5 @@
-streamlit>=1.69
+streamlit>=1.69,<1.70
 pandas
 plotly>=6
-pypdf
 sqlalchemy>=2.0
 psycopg2-binary

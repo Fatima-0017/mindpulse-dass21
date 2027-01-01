@@ -1,4 +1,4 @@
-streamlit
+streamlit>=1.69
 pandas
-plotly
+plotly>=6
 pypdf

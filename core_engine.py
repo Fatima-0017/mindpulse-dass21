@@ -51,7 +51,7 @@ SUBSCALE_TIPS = {
 
 CRISIS_RESOURCES = {
     "message": (
-        "Your responses indicate severe distress. This tool tracks wellness patterns and is not a medical diagnosis—"
+        "Your responses indicate severe distress. This tool tracks wellness patterns and is not a medical diagnosis, so "
         "please consider reaching out to a mental health professional or a confidential support line today."
     ),
     "helplines": [
@@ -199,7 +199,7 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
 
     if total_seconds < 35.0 or max_fast_streak >= 5:
         flags.append(
-            f"Rapid completion pace ({total_seconds}s total) — some statements may have been skipped without full reading."
+            f"You finished in {total_seconds:.0f} seconds, which is faster than most people can read the statements."
         )
 
     same_streak = 1
@@ -214,11 +214,11 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
 
     if max_nonzero_streak >= 7:
         flags.append(
-            f"Repeated identical option ({max_nonzero_streak} times in a row) — check whether each statement was evaluated individually."
+            f"You gave the same answer {max_nonzero_streak} times in a row."
         )
     elif all(a == 0 for a in clean_answers) and total_seconds < 35.0:
         flags.append(
-            "All items were marked '0' at a very rapid pace — consider retaking slowly if you didn't read each statement."
+            "Every answer was 0."
         )
 
     has_cycle = False
@@ -236,7 +236,7 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
 
     if has_cycle:
         flags.append(
-            "Repeating rhythmic selection pattern detected across consecutive questions."
+            "Your answers follow a repeating pattern."
         )
 
     twin_pairs = [(0, 11), (2, 15), (10, 17)]
@@ -245,7 +245,7 @@ def analyze_response_quality(answers: List[int], timings: List[float]) -> Dict:
     )
     if severe_mismatches >= 2:
         flags.append(
-            "Opposite answers (0 vs. 3) appeared across closely related statements — responses may reflect inconsistent reading."
+            "Some statements that mean nearly the same thing got opposite answers."
         )
 
     if len(flags) == 0:
@@ -324,7 +324,7 @@ def check_reliable_change(
     if not previous_scores:
         return {
             "cadence_label": "Baseline Session",
-            "notes": ["Baseline recorded. Check in daily during high-stress periods or weekly for long-term tracking."],
+            "notes": ["This is your first check-in, so there is nothing to compare yet. Come back in a week to see what has changed."],
         }
 
     cadence_label = "Check-In Comparison"
@@ -337,7 +337,7 @@ def check_reliable_change(
             days = delta.days
             if days == 0:
                 cadence_label = "Same-Day Check-In Comparison"
-                time_phrase = "since your earlier check-in today (reflecting short-term mood shifts)"
+                time_phrase = "since your earlier check-in today"
             elif days == 1:
                 cadence_label = "Daily Check-In Comparison"
                 time_phrase = "since yesterday"
@@ -355,9 +355,9 @@ def check_reliable_change(
     for sub in ["Depression", "Anxiety", "Stress"]:
         diff = current_scores[sub] - previous_scores[sub]
         if diff >= RELIABLE_CHANGE_POINTS:
-            insights.append(f"⚠️ **{sub}** increased by **+{diff} points** {time_phrase} (meaningful upward shift).")
+            insights.append(f"**{sub}** went up by {diff} points {time_phrase}.")
         elif diff <= -RELIABLE_CHANGE_POINTS:
-            insights.append(f"✅ **{sub}** dropped by **{abs(diff)} points** {time_phrase} (meaningful improvement).")
+            insights.append(f"**{sub}** went down by {abs(diff)} points {time_phrase}.")
 
     if not insights:
         insights.append(f"No meaningful change {time_phrase} (each score moved by less than {RELIABLE_CHANGE_POINTS} points).")

@@ -33,8 +33,16 @@ class ScoringTests(unittest.TestCase):
             return check_reliable_change({**before, "Depression": depression}, before)["notes"][0]
 
         self.assertIn("No meaningful change", notes(16))
-        self.assertIn("increased", notes(18))
-        self.assertIn("dropped", notes(2))
+        self.assertIn("went up", notes(18))
+        self.assertIn("went down", notes(2))
+
+
+class WelcomeTests(unittest.TestCase):
+    def test_nickname_is_required(self):
+        at = AppTest.from_file(APP, default_timeout=60).run()
+        button(at, "Start").click().run()
+        self.assertEqual(at.session_state.page, "welcome")
+        self.assertEqual(at.error[0].value, "Enter a nickname first.")
 
 
 class QuizTests(unittest.TestCase):
@@ -45,6 +53,7 @@ class QuizTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         os.chdir(tmp.name)
         self.at = AppTest.from_file(APP, default_timeout=60).run()
+        self.at.text_input[0].set_value("tester")
         button(self.at, "Start").click().run()
 
     def test_question_must_be_answered(self):
@@ -66,11 +75,12 @@ class QuizTests(unittest.TestCase):
         for i in range(21):
             self.at.radio[0].set_value(3 if i == 20 else 0).run()
             button(self.at, "Continue" if i == 20 else "Next").click().run()
-        button(self.at, "Calculate").click().run()
+        button(self.at, "See my results").click().run()
         self.assertFalse(self.at.exception)
-        self.assertEqual(self.at.metric[0].value, "6 / 42")
-        self.assertIn("Umang", self.at.error[0].value)
-        button(self.at, "Take New").click().run()
+        self.assertEqual(self.at.session_state.latest_result["score_data"]["scores"]["Depression"], 6)
+        self.assertTrue(any("0311-7786264" in h.proto.body for h in self.at.get("html")))
+        self.assertIn("You don't have to handle this alone", [h.value for h in self.at.header])
+        button(self.at, "New check-in").click().run()
         self.assertIsNone(self.at.radio[0].value)
 
 

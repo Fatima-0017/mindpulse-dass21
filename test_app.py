@@ -11,10 +11,13 @@ from streamlit.testing.v1 import AppTest
 
 import storage
 from core_engine import (
+    MIN_SECONDS,
     SUBSCALE_TIPS,
+    analyze_hesitation,
     analyze_reflection,
     analyze_response_quality,
     calculate_scores,
+    check_live_rushing,
     check_reliable_change,
 )
 from tips import TIPS
@@ -64,7 +67,7 @@ class NoteTests(unittest.TestCase):
 
 
 class AnswerCheckTests(unittest.TestCase):
-    def flags(self, answers, seconds=3.0):
+    def flags(self, answers, seconds=6.0):
         return " ".join(analyze_response_quality(answers, [seconds] * 21)["flags"])
 
     def test_careless_answers_are_flagged(self):
@@ -72,6 +75,27 @@ class AnswerCheckTests(unittest.TestCase):
         self.assertIn("same answer", self.flags([2] * 21))
         self.assertIn("repeating pattern", self.flags([1, 2] * 10 + [1]))
         self.assertIn("repeating pattern", self.flags([0, 1, 2, 3] * 5 + [0]))
+
+    def test_one_pause_does_not_hide_clicking_through(self):
+        timings = [1.9] * 21  # quick clicks plus the network delay
+        timings[9] = 10.0
+        result = analyze_response_quality([0] * 21, timings)
+        self.assertFalse(result["is_valid"])
+        self.assertIn("faster than", result["flags"][0])
+        self.assertTrue(check_live_rushing([1.9] * 21, 5))
+
+    def test_unhurried_zeros_are_allowed(self):
+        result = analyze_response_quality([0] * 21, [6.0] * 21)
+        self.assertTrue(result["is_valid"])
+        self.assertTrue(result["all_same"])
+
+    def test_pauses_are_judged_against_the_persons_own_pace(self):
+        slow_reader = [s * 3 for s in MIN_SECONDS]
+        self.assertEqual(analyze_hesitation(slow_reader), [])
+        slow_reader[9] = 30.0
+        self.assertEqual([h["id"] for h in analyze_hesitation(slow_reader)], [10])
+        slow_reader[9] = 600.0  # stepped away
+        self.assertEqual(analyze_hesitation(slow_reader), [])
 
     def test_careful_answers_are_not(self):
         # Includes 0-1-0-1-0-1, a short run that turns up by chance.
@@ -328,6 +352,25 @@ class HistoryTests(DatabaseTestCase):
         with storage.get_engine().connect() as conn:
             self.assertEqual(len(conn.execute(storage.accounts.select()).all()), 1)
             self.assertEqual(len(conn.execute(storage.check_ins.select()).all()), 1)
+
+    def test_a_retake_replaces_the_check_in(self):
+        for guest in (False, True):
+            at = self.open_app()
+            if guest:
+                button(at, "guest").click().run()
+            else:
+                create_account(at, "ana@example.com")
+                button(at, "Start").click().run()
+            complete_check_in(at)
+            self.assertIn("Every answer was 0", page_text(at))
+            self.assertNotIn("Something to try", [h.value for h in at.header])
+            button(at, "Retake").click().run()
+            complete_check_in(at, last_answer=3)
+            self.assertFalse(at.exception)
+            self.assertIsNone(at.session_state["latest_result"]["previous_scores"])
+            button(at, "Home").click().run()
+            button(at, "my history").click().run()
+            self.assertIn("one check-in so far", page_text(at))
 
     def test_sign_out_clears_results(self):
         at = self.open_app()
